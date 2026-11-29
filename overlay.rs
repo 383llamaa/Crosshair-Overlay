@@ -195,6 +195,11 @@ impl OverlayHandle {
         *self.shared.params.lock().unwrap_or_else(|e| e.into_inner()) = p;
         self.wake();
     }
+    /// Replace only the crosshair (used by the auto-profile thread).
+    pub fn update_cfg(&self, cfg: CrosshairConfig) {
+        self.shared.params.lock().unwrap_or_else(|e| e.into_inner()).cfg = cfg;
+        self.wake();
+    }
     /// Thread-safe: asks the overlay thread to re-read visibility/params.
     pub fn wake(&self) { platform::wake(self.shared.hwnd.load(Ordering::SeqCst)); }
 }

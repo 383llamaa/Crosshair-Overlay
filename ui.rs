@@ -16,11 +16,13 @@ pub fn show_settings(app: &mut App, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut app.tab, Tab::Presets, "Presets");
             ui.selectable_value(&mut app.tab, Tab::Customize, "Customization");
+            ui.selectable_value(&mut app.tab, Tab::Settings, "Settings");
         });
         ui.separator();
         match app.tab {
             Tab::Presets => presets_tab(app, ui),
             Tab::Customize => customize_tab(app, ui),
+            Tab::Settings => settings_tab(app, ui),
         }
     });
 }
@@ -204,5 +206,84 @@ fn customize_tab(app: &mut App, ui: &mut Ui) {
         });
 
         cfg.sanitize(); // keep every typed/dragged value within safe bounds
+    });
+}
+
+// ------------------------------------------------------------------ settings tab
+
+fn settings_tab(app: &mut App, ui: &mut Ui) {
+    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let before = app.auto.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut a = before.clone();
+
+        ui.heading("Per-program crosshairs");
+        ui.checkbox(&mut a.enabled, "Enable automatic switching");
+        ui.checkbox(&mut a.only_when_focused, "Only while the program is the active window");
+        ui.weak("When a listed program is running, its crosshair is selected and shown. When none is running, the crosshair is hidden. The hotkey can still toggle it manually in between.");
+        let active = app.auto.active.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        ui.label(match active {
+            Some(e) => format!("Active program: {e}"),
+            None => "Active program: none".to_string(),
+        });
+        ui.separator();
+
+        let choices: Vec<CrosshairConfig> =
+            app.groups.iter().flat_map(|g| g.items.iter()).chain(app.custom.iter()).cloned().collect();
+        let current = app.cfg.clone();
+        let mut remove: Option<usize> = None;
+
+        if a.rules.is_empty() { ui.weak("No programs yet. Add one below."); }
+        for (i, r) in a.rules.iter_mut().enumerate() {
+            ui.push_id(i, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut r.enabled, "");
+                    ui.add(TextEdit::singleline(&mut r.exe).desired_width(150.0).hint_text("game.exe"));
+                    ComboBox::from_label("").selected_text(r.crosshair.name.clone()).width(170.0).show_ui(ui, |ui| {
+                        for c in &choices {
+                            if ui.selectable_label(c.same_look(&r.crosshair), c.name.as_str()).clicked() {
+                                r.crosshair = c.clone();
+                            }
+                        }
+                    });
+                    if ui.button("Use current").on_hover_text("Use the crosshair you are editing right now").clicked() {
+                        r.crosshair = current.clone();
+                    }
+                    if ui.button("Remove").clicked() { remove = Some(i); }
+                });
+            });
+        }
+        if let Some(i) = remove { a.rules.remove(i); }
+
+        ui.separator();
+        ui.label(RichText::new("Add a program").strong());
+        ui.horizontal(|ui| {
+            ComboBox::from_label("Running programs").selected_text("Pick one...").show_ui(ui, |ui| {
+                for n in &app.proc_list {
+                    if ui.selectable_label(false, n.as_str()).clicked() { app.new_exe = n.clone(); }
+                }
+            });
+            if ui.small_button("Refresh").clicked() { app.refresh_procs(); }
+        });
+        ui.horizontal(|ui| {
+            ui.add(TextEdit::singleline(&mut app.new_exe).desired_width(200.0).hint_text("or type: valorant.exe"));
+            if ui.button("Add program").clicked() {
+                let mut exe = app.new_exe.trim().to_string();
+                if !exe.is_empty() && !exe.contains('.') { exe.push_str(".exe"); }
+                if exe.is_empty() {
+                    app.status = Some((false, "Enter or pick a program first.".into()));
+                } else if a.rules.iter().any(|r| r.exe.eq_ignore_ascii_case(&exe)) {
+                    app.status = Some((false, format!("{exe} is already in the list.")));
+                } else {
+                    a.rules.push(Rule { enabled: true, exe: exe.clone(), crosshair: current.clone() });
+                    app.new_exe.clear();
+                    app.status = Some((true, format!("Added {exe} with your current crosshair. Pick another preset in the list if you like.")));
+                }
+            }
+        });
+        ui.weak("Tip: the program must be running to appear in the picker. You can also type the .exe name from Task Manager.");
+
+        if a != before {
+            *app.auto.cfg.lock().unwrap_or_else(|e| e.into_inner()) = a;
+        }
     });
 }

@@ -1,5 +1,5 @@
 //! Application state and the settings-window update loop.
-use crate::{config::{self, CrosshairConfig, Settings}, hotkey::Hotkeys, overlay::{self, OverlayHandle}, presets};
+use crate::{auto::{self, AutoShared}, procs, config::{self, CrosshairConfig, Settings}, hotkey::Hotkeys, overlay::{self, OverlayHandle}, presets};
 use eframe::egui;
 use std::{
     sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc},
@@ -7,7 +7,7 @@ use std::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Tab { Presets, Customize }
+pub enum Tab { Presets, Customize, Settings }
 
 pub struct App {
     pub cfg: CrosshairConfig,
@@ -22,6 +22,10 @@ pub struct App {
     pub tab: Tab,
     /// (is_ok, message) shown in the status bar.
     pub status: Option<(bool, String)>,
+    /// Per-program auto profiles (shared with the background watcher thread).
+    pub auto: Arc<AutoShared>,
+    pub new_exe: String,
+    pub proc_list: Vec<String>,
     hotkeys: Option<Hotkeys>,
     saved: Settings,
     dirty_since: Option<Instant>,
@@ -37,6 +41,7 @@ impl App {
         let idx = s.monitor.filter(|i| *i < monitors.len()).or_else(|| monitors.iter().position(|m| m.primary)).unwrap_or(0);
         let params = overlay::Params { cfg: s.active.clone(), monitor: monitors[idx].clone(), click_through: s.click_through };
         let overlay = OverlayHandle::spawn(visible.clone(), params);
+        let auto = AutoShared::new(s.auto.clone());
         let mut app = App {
             cfg: s.active.clone(),
             custom: config::load_custom(),
@@ -49,12 +54,17 @@ impl App {
             click_through: s.click_through,
             tab: Tab::Presets,
             status: None,
+            auto: auto.clone(),
+            new_exe: String::new(),
+            proc_list: Vec::new(),
             hotkeys: None,
             saved: s,
             dirty_since: None,
             overlay: overlay.clone(),
             last_params: None,
         };
+        app.refresh_procs();
+        auto::spawn(auto, visible.clone(), overlay.clone(), cc.egui_ctx.clone());
         match Hotkeys::new(cc.egui_ctx.clone(), visible, overlay) {
             Ok(h) => app.hotkeys = Some(h),
             Err(e) => app.status = Some((false, e)),
@@ -145,6 +155,7 @@ impl App {
         Settings {
             active: self.cfg.clone(), visible: self.visible.load(Relaxed), hotkey: self.hotkey.clone(),
             monitor: self.monitor, click_through: self.click_through,
+            auto: self.auto.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
 
@@ -160,6 +171,13 @@ impl App {
         } else {
             ctx.request_repaint_after(Duration::from_millis(550));
         }
+    }
+
+    pub fn refresh_procs(&mut self) {
+        let mut v: Vec<String> = procs::running().into_iter().map(|p| p.exe).collect();
+        v.sort_by_key(|s| s.to_lowercase());
+        v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        self.proc_list = v;
     }
 
     pub fn set_visible(&mut self, on: bool) {
@@ -183,6 +201,9 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
+        // A program just started/closed: adopt the crosshair the watcher thread selected.
+        let pending = self.auto.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(c) = pending { self.cfg = c; }
         self.push_overlay_params();
         crate::ui::show_settings(self, ctx);
         self.autosave(ctx);
