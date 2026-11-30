@@ -6,6 +6,10 @@
 //! hidden. Only *changes* trigger an action, so the hotkey and manual edits keep
 //! working in between. The thread talks to the overlay directly, so it keeps working
 //! while the settings window is minimized.
+//!
+//! Performance: the config is never cloned wholesale. Each pass copies only the (short)
+//! exe names, skips the process scan when no rule is enabled, and clones a crosshair
+//! only when the selection actually changes.
 use crate::{config::{AutoConfig, CrosshairConfig}, overlay::OverlayHandle, procs};
 use std::{
     sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Mutex, MutexGuard},
@@ -36,20 +40,40 @@ pub fn spawn(shared: Arc<AutoShared>, visible: Arc<AtomicBool>, overlay: Overlay
             // Outer None = "not evaluated yet", so the first pass always applies its result.
             let mut last: Option<Option<(String, CrosshairConfig)>> = None;
             loop {
-                let a = lock(&shared.cfg).clone();
-                if !a.enabled {
+                // Copy just what the scan needs (rule index + lowercase exe name).
+                let (enabled, focused, wanted) = {
+                    let a = lock(&shared.cfg);
+                    let w: Vec<(usize, String)> = if a.enabled {
+                        a.rules.iter().enumerate()
+                            .filter(|(_, r)| r.enabled && !r.exe.trim().is_empty())
+                            .map(|(i, r)| (i, r.exe.trim().to_lowercase()))
+                            .collect()
+                    } else { Vec::new() };
+                    (a.enabled, a.only_when_focused, w)
+                };
+
+                if !enabled {
                     last = None;
                     *lock(&shared.active) = None;
                 } else {
-                    let procs = procs::running();
-                    let fg = if a.only_when_focused { procs::foreground_pid() } else { None };
-                    let found = a.rules.iter().find(|r| {
-                        let exe = r.exe.trim();
-                        r.enabled && !exe.is_empty()
-                            && procs.iter().any(|p| p.exe.eq_ignore_ascii_case(exe) && (!a.only_when_focused || Some(p.pid) == fg))
-                    });
-                    let key = found.map(|r| (r.exe.trim().to_lowercase(), r.crosshair.clone()));
-                    if last.as_ref() != Some(&key) {
+                    let found: Option<usize> = if wanted.is_empty() { None } else {
+                        let procs = procs::running();
+                        let fg = if focused { procs::foreground_pid() } else { None };
+                        wanted.iter()
+                            .find(|(_, exe)| procs.iter().any(|p| p.exe.eq_ignore_ascii_case(exe) && (!focused || Some(p.pid) == fg)))
+                            .map(|(i, _)| *i)
+                    };
+
+                    let a = lock(&shared.cfg);
+                    let cur = found.and_then(|i| a.rules.get(i)).map(|r| (r.exe.trim().to_lowercase(), &r.crosshair));
+                    let same = match (&last, &cur) {
+                        (Some(None), None) => true,
+                        (Some(Some((le, lc))), Some((ce, cc))) => le == ce && lc == *cc,
+                        _ => false,
+                    };
+                    if !same {
+                        let key = cur.map(|(e, c)| (e, c.clone()));
+                        drop(a);
                         match &key {
                             Some((exe, cfg)) => {
                                 visible.store(true, Relaxed);

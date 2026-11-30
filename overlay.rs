@@ -12,9 +12,12 @@
 //!    global hotkey posts a wake-up message. A 2s timer re-asserts TOPMOST.
 //!  * Works over windowed / borderless-fullscreen games, not exclusive fullscreen.
 use crate::config::*;
-use eframe::egui::{pos2, Color32, Painter, Pos2, Rect, Stroke};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use eframe::egui::{pos2, Color32, ColorImage, Id, Painter, Pos2, Rect, Stroke, TextureHandle, TextureOptions};
 use std::{
+    collections::{hash_map::DefaultHasher, HashMap},
     f32::consts::FRAC_1_SQRT_2,
+    hash::{Hash, Hasher},
     sync::{atomic::{AtomicBool, AtomicIsize, Ordering}, Arc, Mutex},
 };
 
@@ -41,8 +44,38 @@ pub fn window_size_px(cfg: &CrosshairConfig) -> u32 {
     }
     if cfg.ring.enabled { e = e.max(cfg.ring.radius + cfg.ring.thickness + 2.0); }
     if cfg.dot.enabled { e = e.max(cfg.dot.radius + cfg.dot.outline_thickness + 2.0); }
+    if let Some(pm) = decoded(&cfg.image) {
+        e = e.max(pm.width().max(pm.height()) as f32 * cfg.image.scale / 2.0 + 2.0);
+    }
     let s = (e * 2.0 + 8.0).ceil().clamp(16.0, 2048.0) as u32;
     (s + 1) & !1
+}
+
+// ------------------------------------------------------------------ PNG support
+
+/// Validates PNG bytes and returns (width, height).
+pub fn png_size(bytes: &[u8]) -> Result<(u32, u32), String> {
+    tiny_skia::Pixmap::decode_png(bytes).map(|p| (p.width(), p.height())).map_err(|e| format!("Not a valid PNG: {e}"))
+}
+
+fn image_key(img: &ImageConfig) -> u64 {
+    let mut h = DefaultHasher::new();
+    img.png.hash(&mut h);
+    h.finish()
+}
+
+/// Decoded PNG, cached by content hash so previews / thumbnails / the overlay never re-decode.
+fn decoded(img: &ImageConfig) -> Option<Arc<tiny_skia::Pixmap>> {
+    if !img.enabled || img.png.is_empty() { return None; }
+    static CACHE: Mutex<Option<HashMap<u64, Option<Arc<tiny_skia::Pixmap>>>>> = Mutex::new(None);
+    let key = image_key(img);
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    if let Some(v) = map.get(&key) { return v.clone(); }
+    if map.len() >= 32 { map.clear(); }
+    let pm = B64.decode(img.png.trim()).ok().and_then(|b| tiny_skia::Pixmap::decode_png(&b).ok()).map(Arc::new);
+    map.insert(key, pm.clone());
+    pm
 }
 
 // ------------------------------------------------------------------ drawing
@@ -54,10 +87,17 @@ pub trait Canvas {
     fn circle_fill(&mut self, cx: f32, cy: f32, r: f32, c: Rgba);
     fn circle_stroke(&mut self, cx: f32, cy: f32, r: f32, w: f32, c: Rgba);
     fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: Rgba);
+    /// Draws a decoded PNG centered at (cx, cy), scaled by `img.scale`.
+    fn image(&mut self, cx: f32, cy: f32, img: &ImageConfig, src: &tiny_skia::Pixmap);
 }
 
 /// Draws the crosshair centered at (cx, cy), snapped to the pixel grid.
 pub fn draw_crosshair(cv: &mut dyn Canvas, cx: f32, cy: f32, cfg: &CrosshairConfig) {
+    // PNG image (underneath everything else)
+    if cfg.image.opacity > 0.0 {
+        if let Some(src) = decoded(&cfg.image) { cv.image(cx, cy, &cfg.image, &src); }
+    }
+
     // Ring (underneath everything else)
     let r = &cfg.ring;
     if r.enabled && r.color[3] > 0 {
@@ -123,6 +163,31 @@ impl Canvas for EguiCanvas<'_> {
         let s = self.ppp;
         self.p.line_segment([pos2(x0 / s, y0 / s), pos2(x1 / s, y1 / s)], Stroke::new(w / s, col(c)));
     }
+    fn image(&mut self, cx: f32, cy: f32, img: &ImageConfig, src: &tiny_skia::Pixmap) {
+        let ctx = self.p.ctx();
+        let id = Id::new(("crosshair_png", image_key(img)));
+        let cached: Option<TextureHandle> = ctx.data(|d| d.get_temp(id));
+        let tex = match cached {
+            Some(t) => t,
+            None => {
+                let mut px = Vec::with_capacity(src.pixels().len() * 4);
+                for p in src.pixels() {
+                    let c = p.demultiply();
+                    px.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+                }
+                let ci = ColorImage::from_rgba_unmultiplied([src.width() as usize, src.height() as usize], &px);
+                let t = ctx.load_texture("crosshair_png", ci, TextureOptions::LINEAR);
+                ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+                t
+            }
+        };
+        let s = self.ppp;
+        let (hw, hh) = (src.width() as f32 * img.scale / 2.0, src.height() as f32 * img.scale / 2.0);
+        let rect = Rect::from_min_max(pos2((cx - hw) / s, (cy - hh) / s), pos2((cx + hw) / s, (cy + hh) / s));
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let a = (img.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        self.p.image(tex.id(), rect, uv, Color32::from_white_alpha(a));
+    }
 }
 
 /// egui version, used for the live preview and preset thumbnails.
@@ -166,6 +231,18 @@ impl Canvas for SkiaCanvas {
             let st = tiny_skia::Stroke { width: w, ..Default::default() };
             self.pm.stroke_path(&path, &Self::paint(c, true), &st, tiny_skia::Transform::identity(), None);
         }
+    }
+    fn image(&mut self, cx: f32, cy: f32, img: &ImageConfig, src: &tiny_skia::Pixmap) {
+        let s = img.scale;
+        let tx = (cx - src.width() as f32 * s / 2.0).round();
+        let ty = (cy - src.height() as f32 * s / 2.0).round();
+        let paint = tiny_skia::PixmapPaint {
+            opacity: img.opacity.clamp(0.0, 1.0),
+            quality: if (s - 1.0).abs() < 1e-3 { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear },
+            ..Default::default()
+        };
+        let t = tiny_skia::Transform::from_translate(tx, ty).pre_scale(s, s);
+        self.pm.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
     }
 }
 

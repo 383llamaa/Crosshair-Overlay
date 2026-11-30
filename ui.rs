@@ -74,7 +74,7 @@ fn tile(ui: &mut Ui, cfg: &CrosshairConfig, selected: bool) -> egui::Response {
 
 fn presets_tab(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
-        if ui.button("Import Custom .json").clicked() { app.import_json(); }
+        if ui.button("Import .json / .png").clicked() { app.import_files(); }
         if ui.button("Export Current as .json").clicked() { app.export_json(); }
         if ui.button("Save Current as Preset").clicked() { app.save_current_as_preset(); }
     });
@@ -92,7 +92,7 @@ fn presets_tab(app: &mut App, ui: &mut Ui) {
             ui.add_space(8.0);
         }
         ui.heading("My / Imported");
-        if app.custom.is_empty() { ui.weak("Nothing here yet. Import a .json or save the current crosshair as a preset."); }
+        if app.custom.is_empty() { ui.weak("Nothing here yet. Import (or drag & drop) a .json / .png, or save the current crosshair as a preset."); }
         ui.horizontal_wrapped(|ui| {
             for (i, c) in app.custom.iter().enumerate() {
                 let r = tile(ui, c, c.same_look(&app.cfg));
@@ -127,6 +127,7 @@ fn color_row(ui: &mut Ui, label: &str, c: &mut Rgba) {
 }
 
 fn customize_tab(app: &mut App, ui: &mut Ui) {
+    let mut load_png = false;
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         // Live preview
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 130.0), Sense::hover());
@@ -197,6 +198,18 @@ fn customize_tab(app: &mut App, ui: &mut Ui) {
             color_row(ui, "Color", &mut r.color);
         });
 
+        CollapsingHeader::new("Image (PNG)").default_open(false).show(ui, |ui| {
+            let im = &mut cfg.image;
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut im.enabled, "Enabled");
+                if ui.button("Load PNG...").clicked() { load_png = true; }
+                if ui.button("Remove").clicked() { im.enabled = false; im.png.clear(); }
+            });
+            slider(ui, "Scale", &mut im.scale, 0.1..=8.0, 0.05);
+            slider(ui, "Opacity", &mut im.opacity, 0.0..=1.0, 0.01);
+            if im.png.is_empty() { ui.weak("No image loaded. Transparent PNGs work best (max 1024x1024)."); }
+        });
+
         CollapsingHeader::new("Position offset").default_open(true).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("X:"); ui.add(DragValue::new(&mut cfg.offset_x).speed(0.25).suffix(" px"));
@@ -207,14 +220,17 @@ fn customize_tab(app: &mut App, ui: &mut Ui) {
 
         cfg.sanitize(); // keep every typed/dragged value within safe bounds
     });
+    if load_png { app.load_png_into_current(); }
 }
 
 // ------------------------------------------------------------------ settings tab
 
 fn settings_tab(app: &mut App, ui: &mut Ui) {
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        let before = app.auto.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut a = before.clone();
+        // Edit the shared config in place (no per-frame clones). The watcher thread only
+        // waits for this lock for the duration of one UI frame.
+        let mut guard = app.auto.cfg.lock().unwrap_or_else(|e| e.into_inner());
+        let a = &mut *guard;
 
         ui.heading("Per-program crosshairs");
         ui.checkbox(&mut a.enabled, "Enable automatic switching");
@@ -227,9 +243,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui) {
         });
         ui.separator();
 
-        let choices: Vec<CrosshairConfig> =
-            app.groups.iter().flat_map(|g| g.items.iter()).chain(app.custom.iter()).cloned().collect();
-        let current = app.cfg.clone();
+        let choices: Vec<&CrosshairConfig> = app.groups.iter().flat_map(|g| g.items.iter()).chain(app.custom.iter()).collect();
         let mut remove: Option<usize> = None;
 
         if a.rules.is_empty() { ui.weak("No programs yet. Add one below."); }
@@ -241,12 +255,12 @@ fn settings_tab(app: &mut App, ui: &mut Ui) {
                     ComboBox::from_label("").selected_text(r.crosshair.name.clone()).width(170.0).show_ui(ui, |ui| {
                         for c in &choices {
                             if ui.selectable_label(c.same_look(&r.crosshair), c.name.as_str()).clicked() {
-                                r.crosshair = c.clone();
+                                r.crosshair = (*c).clone();
                             }
                         }
                     });
                     if ui.button("Use current").on_hover_text("Use the crosshair you are editing right now").clicked() {
-                        r.crosshair = current.clone();
+                        r.crosshair = app.cfg.clone();
                     }
                     if ui.button("Remove").clicked() { remove = Some(i); }
                 });
@@ -262,7 +276,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui) {
                     if ui.selectable_label(false, n.as_str()).clicked() { app.new_exe = n.clone(); }
                 }
             });
-            if ui.small_button("Refresh").clicked() { app.refresh_procs(); }
+            if ui.small_button("Refresh").clicked() { app.proc_list = App::scan_procs(); }
         });
         ui.horizontal(|ui| {
             ui.add(TextEdit::singleline(&mut app.new_exe).desired_width(200.0).hint_text("or type: valorant.exe"));
@@ -274,16 +288,12 @@ fn settings_tab(app: &mut App, ui: &mut Ui) {
                 } else if a.rules.iter().any(|r| r.exe.eq_ignore_ascii_case(&exe)) {
                     app.status = Some((false, format!("{exe} is already in the list.")));
                 } else {
-                    a.rules.push(Rule { enabled: true, exe: exe.clone(), crosshair: current.clone() });
+                    a.rules.push(Rule { enabled: true, exe: exe.clone(), crosshair: app.cfg.clone() });
                     app.new_exe.clear();
                     app.status = Some((true, format!("Added {exe} with your current crosshair. Pick another preset in the list if you like.")));
                 }
             }
         });
         ui.weak("Tip: the program must be running to appear in the picker. You can also type the .exe name from Task Manager.");
-
-        if a != before {
-            *app.auto.cfg.lock().unwrap_or_else(|e| e.into_inner()) = a;
-        }
     });
 }

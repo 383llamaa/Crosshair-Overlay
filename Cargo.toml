@@ -11,7 +11,8 @@ serde_json = "1"
 global-hotkey = "0.6"   # system-wide hotkey (RegisterHotKey on Windows)
 rfd = "0.15"            # native open/save file dialogs
 dirs = "5"              # %APPDATA% lookup
-tiny-skia = "0.11"      # CPU rasterizer for the native overlay window
+tiny-skia = "0.11"      # CPU rasterizer for the native overlay window (also decodes PNGs)
+base64 = "0.22"         # embeds imported PNGs inside the crosshair JSON
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [
